@@ -9,6 +9,7 @@ use givc::utils::access_control::Authorizer;
 use givc::utils::auth::Authenticator;
 use givc_common::pb::reflection::ADMIN_DESCRIPTOR;
 use std::path::PathBuf;
+use std::time::Duration;
 use tonic::transport::Server;
 use tonic_middleware::RequestInterceptorLayer;
 use tracing::{debug, info};
@@ -60,6 +61,12 @@ struct Cli {
         value_delimiter = ','
     )]
     services: Option<Vec<String>>,
+
+    #[arg(long, env = "IDLE_SUSPEND_VMS", value_delimiter = ' ', num_args = 0..)]
+    idle_suspend_vms: Vec<String>,
+
+    #[arg(long, env = "IDLE_SUSPEND_DELAY", default_value_t = 300)]
+    idle_suspend_delay: u64,
 }
 
 #[tokio::main]
@@ -94,6 +101,8 @@ async fn main() -> anyhow::Result<()> {
         cli.policy_admin,
         cli.policy_store,
         cli.policy_config,
+        cli.idle_suspend_vms,
+        Duration::from_secs(cli.idle_suspend_delay),
     )?;
 
     let admin_service_svc = admin::server::AdminServiceServer::new(admin_impl);

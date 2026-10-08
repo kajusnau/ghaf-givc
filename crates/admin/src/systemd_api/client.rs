@@ -134,6 +134,45 @@ impl SystemDClient {
         Self::status_response(response)
     }
 
+    /// Suspend VM `vm` (host agent only)
+    /// # Errors
+    /// Return `Err()` if something fail during RPC
+    pub async fn suspend_vm(&self, vm: String) -> anyhow::Result<()> {
+        let request = pb::systemd::VmRequest { vm_name: vm };
+        self.connect()
+            .await?
+            .suspend_vm(request)
+            .await
+            .rewrap_err()?;
+        Ok(())
+    }
+
+    /// Resume VM `vm` (host agent only)
+    /// # Errors
+    /// Return `Err()` if something fail during RPC
+    pub async fn resume_vm(&self, vm: String) -> anyhow::Result<()> {
+        let request = pb::systemd::VmRequest { vm_name: vm };
+        self.connect()
+            .await?
+            .resume_vm(request)
+            .await
+            .rewrap_err()?;
+        Ok(())
+    }
+
+    /// Ask a VM agent whether its VM may be suspended
+    /// # Errors
+    /// Return `Err()` if something fail during RPC
+    pub async fn idle_check(&self) -> anyhow::Result<pb::systemd::IdleResponse> {
+        let response = self
+            .connect()
+            .await?
+            .idle_check(pb::systemd::Empty {})
+            .await
+            .rewrap_err()?;
+        Ok(response.into_inner())
+    }
+
     /// Start `unit` on remote host
     /// # Errors
     /// Return `Err()` if something fail during RPC

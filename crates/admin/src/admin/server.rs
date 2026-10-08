@@ -3,7 +3,11 @@
 
 #![allow(clippy::similar_names)]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_stream::try_stream;
@@ -11,7 +15,7 @@ use givc_common::query::Event;
 use regex::Regex;
 use tokio::sync::Mutex;
 use tonic::{Code, Response, Status};
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info, trace, warn};
 
 use givc_client::endpoint::{EndpointConfig, TlsConfig};
 use givc_common::query::QueryResult;
@@ -19,6 +23,7 @@ use givc_policyadmin::policy::run_policy_admin;
 use givc_policyadmin::policy_manager::{PolicyManager, Update, UpdateReceiver};
 
 use crate::admin::entry::{Placement, RegistryEntry};
+use crate::admin::idle::IdleTracker;
 use crate::admin::policyclient::PolicyAdminClient;
 use crate::admin::registry::Registry;
 use crate::pb::{
@@ -61,6 +66,9 @@ struct AdminServiceImpl {
     locale_assigns: Mutex<Vec<pb::locale::LocaleAssignment>>,
     timezone: Mutex<String>,
     policy_manager: Option<Arc<PolicyManager>>,
+    idle: std::sync::Mutex<IdleTracker>,
+    idle_resumed: std::sync::atomic::AtomicBool,
+    idle_gate: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -97,6 +105,8 @@ impl AdminService {
         enable_policy_admin: bool,
         policy_store: Option<PathBuf>,
         policy_config: Option<String>,
+        idle_vms: Vec<String>,
+        idle_delay: Duration,
     ) -> anyhow::Result<Self> {
         let (manager, updates) = if enable_policy_admin {
             Some(AdminServiceImpl::setup_policy_admin(
@@ -107,7 +117,9 @@ impl AdminService {
             None
         }
         .unzip();
-        let inner = Arc::new(AdminServiceImpl::new(use_tls, manager));
+        let inner = Arc::new(AdminServiceImpl::new(
+            use_tls, manager, idle_vms, idle_delay,
+        ));
         if monitoring {
             let clone = inner.clone();
             tokio::task::spawn(async move {
@@ -138,7 +150,12 @@ impl AdminService {
 
 impl AdminServiceImpl {
     #[must_use]
-    fn new(use_tls: Option<TlsConfig>, policy_manager: Option<Arc<PolicyManager>>) -> Self {
+    fn new(
+        use_tls: Option<TlsConfig>,
+        policy_manager: Option<Arc<PolicyManager>>,
+        idle_vms: Vec<String>,
+        idle_delay: Duration,
+    ) -> Self {
         let timezone = std::fs::read_to_string(TIMEZONE_CONF)
             .ok()
             .and_then(|l| l.lines().next().map(ToOwned::to_owned))
@@ -158,6 +175,7 @@ impl AdminServiceImpl {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let idle_resumed = idle_vms.is_empty();
         Self {
             registry: Registry::new(),
             state: State::Init,
@@ -165,6 +183,9 @@ impl AdminServiceImpl {
             timezone: Mutex::new(timezone),
             locale_assigns: Mutex::new(locale_assigns),
             policy_manager,
+            idle: std::sync::Mutex::new(IdleTracker::new(&idle_vms, idle_delay)),
+            idle_resumed: std::sync::atomic::AtomicBool::new(idle_resumed),
+            idle_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -451,12 +472,19 @@ impl AdminServiceImpl {
             watch.tick().await;
             let watch_list = self.registry.watch_list();
             for entry in watch_list {
+                if entry
+                    .vm_name()
+                    .is_some_and(|vm| self.idle.lock().unwrap().is_suspended(vm))
+                {
+                    continue;
+                }
                 trace!("Monitoring {}", entry.name);
                 let name = entry.name.clone();
                 if let Err(err) = self.monitor_routine(entry).await {
                     error!("Error during watch {}: {err}", name);
                 }
             }
+            self.idle_tick().await;
         }
     }
 
@@ -475,6 +503,7 @@ impl AdminServiceImpl {
             .as_deref()
             .map_or(VmName::App(&name), VmName::Vm);
         let vm_name = vm.vm_service();
+        self.ensure_awake(&vm.to_string()).await?;
         let systemd_agent_name = vm.agent_service();
 
         info!("Starting app {name} on {vm_name} via {systemd_agent_name}");
@@ -529,6 +558,97 @@ impl AdminServiceImpl {
         let response = client.notify_user(notification).await?;
         Ok(response.into_inner())
     }
+
+    async fn ensure_awake(&self, vm: &str) -> anyhow::Result<()> {
+        let _gate = self.idle_gate.lock().await;
+        if self.idle.lock().unwrap().is_suspended(vm) {
+            info!("Resuming {vm}");
+            SystemDClient::new(self.host_endpoint()?)
+                .resume_vm(vm.to_owned())
+                .await
+                .with_context(|| format!("failed to resume {vm}"))?;
+        }
+        self.idle.lock().unwrap().woke(vm);
+        Ok(())
+    }
+
+    async fn ensure_app_vm_awake(&self, app_name: &str) -> anyhow::Result<()> {
+        let vm = self
+            .registry
+            .by_name(app_name)
+            .ok()
+            .and_then(|e| e.vm_name().map(str::to_owned));
+        match vm {
+            Some(vm) => self.ensure_awake(&vm).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn idle_tick(&self) {
+        let Ok(host) = self.host_endpoint() else {
+            return;
+        };
+        let host = SystemDClient::new(host);
+        let vms = self.idle.lock().unwrap().vms();
+        // A previous admin instance may have left VMs suspended.
+        if !self
+            .idle_resumed
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            for vm in &vms {
+                if let Err(e) = host.resume_vm(vm.clone()).await {
+                    debug!("startup resume of {vm}: {e}");
+                }
+            }
+        }
+        for vm in vms {
+            let apps = self.registry.filter_map(|e| {
+                (e.r#type.service == ServiceType::App && e.vm_name() == Some(vm.as_str()))
+                    .then_some(())
+            });
+            if !self
+                .idle
+                .lock()
+                .unwrap()
+                .tick(&vm, apps.len(), Instant::now())
+            {
+                continue;
+            }
+            let _gate = self.idle_gate.lock().await;
+            if !self
+                .idle
+                .lock()
+                .unwrap()
+                .tick(&vm, apps.len(), Instant::now())
+            {
+                continue;
+            }
+            let check = match self.agent_endpoint(&VmName::Vm(&vm).agent_service()) {
+                Ok(agent) => SystemDClient::new(agent).idle_check().await,
+                Err(e) => Err(e),
+            };
+            match check {
+                Ok(r) if r.idle => match host.suspend_vm(vm.clone()).await {
+                    Ok(()) => {
+                        info!("Suspended idle {vm}");
+                        self.idle.lock().unwrap().suspended(&vm);
+                    }
+                    Err(e) => {
+                        warn!("Suspending {vm} failed: {e}");
+                        self.idle.lock().unwrap().busy(&vm, Instant::now());
+                    }
+                },
+                Ok(r) => {
+                    debug!("{vm} stays awake: {}", r.reason);
+                    self.idle.lock().unwrap().busy(&vm, Instant::now());
+                }
+                Err(e) => {
+                    warn!("Idle check of {vm} failed: {e}");
+                    self.idle.lock().unwrap().busy(&vm, Instant::now());
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -564,6 +684,12 @@ impl pb::admin_service_server::AdminService for AdminService {
         let mut need_update = None;
         if !entry.status.is_valid() {
             need_update = Some(entry.clone());
+        }
+
+        if entry.r#type.service == ServiceType::Mgr
+            && let Some(vm) = entry.vm_name()
+        {
+            self.inner.idle.lock().unwrap().woke(vm);
         }
 
         self.inner.register(entry);
@@ -652,6 +778,7 @@ impl pb::admin_service_server::AdminService for AdminService {
         request: tonic::Request<givc_common::pb::ServiceRequest>,
     ) -> std::result::Result<tonic::Response<StartResponse>, tonic::Status> {
         escalate(request, async move |req| {
+            self.inner.ensure_awake(&req.vm_name).await?;
             let registry_id = self
                 .inner
                 .start_unit_on_vm(&req.service_name, &req.vm_name)
@@ -666,6 +793,7 @@ impl pb::admin_service_server::AdminService for AdminService {
         request: tonic::Request<givc_common::pb::ServiceRequest>,
     ) -> std::result::Result<tonic::Response<ApplicationResponse>, tonic::Status> {
         escalate(request, async move |req| {
+            self.inner.ensure_awake(&req.vm_name).await?;
             self.inner
                 .stop_unit_on_vm(&req.service_name, &req.vm_name)
                 .await?;
@@ -679,6 +807,7 @@ impl pb::admin_service_server::AdminService for AdminService {
         request: tonic::Request<ApplicationRequest>,
     ) -> std::result::Result<tonic::Response<ApplicationResponse>, tonic::Status> {
         escalate(request, async move |req| {
+            self.inner.ensure_app_vm_awake(&req.app_name).await?;
             let agent = self.inner.agent_endpoint(&req.app_name)?;
             let client = SystemDClient::new(agent);
             for each in self.inner.app_entries(&req.app_name)? {
@@ -698,6 +827,7 @@ impl pb::admin_service_server::AdminService for AdminService {
         request: tonic::Request<ApplicationRequest>,
     ) -> std::result::Result<tonic::Response<ApplicationResponse>, tonic::Status> {
         escalate(request, async move |req| {
+            self.inner.ensure_app_vm_awake(&req.app_name).await?;
             let agent = self.inner.agent_endpoint(&req.app_name)?;
             let client = SystemDClient::new(agent);
             for each in self.inner.app_entries(&req.app_name)? {
@@ -717,6 +847,7 @@ impl pb::admin_service_server::AdminService for AdminService {
         request: tonic::Request<ApplicationRequest>,
     ) -> std::result::Result<tonic::Response<ApplicationResponse>, tonic::Status> {
         escalate(request, async move |req| {
+            self.inner.ensure_app_vm_awake(&req.app_name).await?;
             let agent = self.inner.agent_endpoint(&req.app_name)?;
             let client = SystemDClient::new(agent);
             for each in self.inner.app_entries(&req.app_name)? {

@@ -139,6 +139,19 @@ in
       '';
     };
 
+    idleSuspend = {
+      vms = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "App VMs to suspend while they run no applications.";
+      };
+      delaySec = mkOption {
+        type = types.int;
+        default = 300;
+        description = "Seconds a VM must be idle before it is suspended.";
+      };
+    };
+
     tls = mkOption {
       type = tlsSubmodule;
       default = { };
@@ -318,27 +331,30 @@ in
             cfg.policyAdmin.enable && cfg.policyAdmin.factoryPolicies.enable
           ) "-!${lib.getExe preStartScript}";
         };
-        environment = {
-          "NAME" = "${cfg.name}";
-          "TYPE" = "4";
-          "SUBTYPE" = "5";
-          "TLS" = "${trivial.boolToString cfg.tls.enable}";
-          "SERVICES" = "${concatStringsSep " " cfg.services}";
-          "POLICY_ADMIN" = "${trivial.boolToString cfg.policyAdmin.enable}";
-          "POLICY_CONFIG" = "${toJSON jsonPolicies}";
-          "POLICY_STORE" = "${cfg.policyAdmin.storePath}";
-          "ACCESS_CONTROL" = "${trivial.boolToString cfg.accessControl.enable}";
-          "CEDAR_FILE" = "${rulesFilePath}";
-        }
-        // attrsets.optionalAttrs cfg.tls.enable {
-          "CA_CERT" = "${cfg.tls.caCertPath}";
-          "HOST_CERT" = "${cfg.tls.certPath}";
-          "HOST_KEY" = "${cfg.tls.keyPath}";
-        }
-        // attrsets.optionalAttrs cfg.debug {
-          "RUST_BACKTRACE" = "1";
-          "GIVC_LOG" = "givc=info";
-        };
+        environment =
+          {
+            "NAME" = "${cfg.name}";
+            "TYPE" = "4";
+            "SUBTYPE" = "5";
+            "TLS" = "${trivial.boolToString cfg.tls.enable}";
+            "SERVICES" = "${concatStringsSep " " cfg.services}";
+            "IDLE_SUSPEND_VMS" = "${concatStringsSep " " cfg.idleSuspend.vms}";
+            "IDLE_SUSPEND_DELAY" = "${toString cfg.idleSuspend.delaySec}";
+            "POLICY_ADMIN" = "${trivial.boolToString cfg.policyAdmin.enable}";
+            "POLICY_CONFIG" = "${toJSON jsonPolicies}";
+            "POLICY_STORE" = "${cfg.policyAdmin.storePath}";
+            "ACCESS_CONTROL" = "${trivial.boolToString cfg.accessControl.enable}";
+            "CEDAR_FILE" = "${rulesFilePath}";
+          }
+          // attrsets.optionalAttrs cfg.tls.enable {
+            "CA_CERT" = "${cfg.tls.caCertPath}";
+            "HOST_CERT" = "${cfg.tls.certPath}";
+            "HOST_KEY" = "${cfg.tls.keyPath}";
+          }
+          // attrsets.optionalAttrs cfg.debug {
+            "RUST_BACKTRACE" = "1";
+            "GIVC_LOG" = "givc=info";
+          };
       };
     networking.firewall.allowedTCPPorts = unique (map (addr: strings.toInt addr.port) tcpAddresses);
     environment.etc."${rulesFile}" = mkIf cfg.accessControl.enable {

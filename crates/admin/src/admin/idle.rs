@@ -119,6 +119,15 @@ mod tests {
     }
 
     #[test]
+    fn woke_on_non_suspended_vm_clears_timer() {
+        let mut t = tracker();
+        let t0 = Instant::now();
+        t.tick("comms-vm", 0, t0);
+        t.woke("comms-vm");
+        assert!(!t.tick("comms-vm", 0, t0 + DELAY));
+    }
+
+    #[test]
     fn busy_restarts_timer_from_now() {
         let mut t = tracker();
         let t0 = Instant::now();
