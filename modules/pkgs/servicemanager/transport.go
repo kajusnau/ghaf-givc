@@ -206,6 +206,24 @@ func (s *SystemdControlServer) UnfreezeUnit(ctx context.Context, req *givc_syste
 	return resp, nil
 }
 
+// SuspendVm handles the gRPC request to suspend a crosvm-backed app VM.
+func (s *SystemdControlServer) SuspendVm(ctx context.Context, req *givc_systemd.VmRequest) (*givc_systemd.Empty, error) {
+	log.Infof("Incoming request to suspend VM %v", req)
+	if err := s.Controller.ControlVm(ctx, req.VmName, "suspend"); err != nil {
+		return nil, grpc_status.Error(grpc_codes.Unknown, fmt.Sprintf("cannot suspend vm: %s", err))
+	}
+	return &givc_systemd.Empty{}, nil
+}
+
+// ResumeVm handles the gRPC request to resume a crosvm-backed app VM.
+func (s *SystemdControlServer) ResumeVm(ctx context.Context, req *givc_systemd.VmRequest) (*givc_systemd.Empty, error) {
+	log.Infof("Incoming request to resume VM %v", req)
+	if err := s.Controller.ControlVm(ctx, req.VmName, "resume"); err != nil {
+		return nil, grpc_status.Error(grpc_codes.Unknown, fmt.Sprintf("cannot resume vm: %s", err))
+	}
+	return &givc_systemd.Empty{}, nil
+}
+
 // MonitorUnit handles the gRPC request to monitor a systemd unit's resource usage.
 // This is legacy code and will be removed.
 func (s *SystemdControlServer) MonitorUnit(req *givc_systemd.UnitResourceRequest, stream givc_systemd.UnitControlService_MonitorUnitServer) error {

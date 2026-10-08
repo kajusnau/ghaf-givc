@@ -36,6 +36,17 @@ message UnitResourceResponse {
     float memory_usage = 2;
 }
 
+message VmRequest {
+    string VmName = 1;              // VM name without unit decoration, e.g. "comms-vm"
+}
+
+message IdleResponse {
+    bool Idle = 1;
+    string Reason = 2;              // Why the VM must stay awake, empty when idle
+}
+
+message Empty {}
+
 service UnitControlService {
     // Start remote application (session service)
     rpc StartApplication(AppUnitRequest) returns (UnitResponse) {}
@@ -53,4 +64,9 @@ service UnitControlService {
     rpc GetUnitStatus(UnitRequest) returns (UnitResponse) {}
     // Obsolete monitoring function
     rpc MonitorUnit(UnitResourceRequest) returns (stream UnitResourceResponse) {}
+    // Suspend/resume a crosvm VM through its control socket (host agent only)
+    rpc SuspendVm(VmRequest) returns (Empty) {}
+    rpc ResumeVm(VmRequest) returns (Empty) {}
+    // Report whether this VM may be suspended (app VM agents)
+    rpc IdleCheck(Empty) returns (IdleResponse) {}
 }

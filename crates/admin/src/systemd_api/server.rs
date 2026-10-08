@@ -72,4 +72,22 @@ impl pb::systemd::unit_control_service_server::UnitControlService for SystemdSer
     ) -> Result<Response<pb::systemd::UnitResponse>, Status> {
         unimplemented!()
     }
+    async fn suspend_vm(
+        &self,
+        _request: Request<pb::systemd::VmRequest>,
+    ) -> Result<Response<pb::systemd::Empty>, Status> {
+        unimplemented!()
+    }
+    async fn resume_vm(
+        &self,
+        _request: Request<pb::systemd::VmRequest>,
+    ) -> Result<Response<pb::systemd::Empty>, Status> {
+        unimplemented!()
+    }
+    async fn idle_check(
+        &self,
+        _request: Request<pb::systemd::Empty>,
+    ) -> Result<Response<pb::systemd::IdleResponse>, Status> {
+        unimplemented!()
+    }
 }
