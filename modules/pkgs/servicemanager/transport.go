@@ -224,6 +224,15 @@ func (s *SystemdControlServer) ResumeVm(ctx context.Context, req *givc_systemd.V
 	return &givc_systemd.Empty{}, nil
 }
 
+// IdleCheck handles the gRPC request to check if this VM is idle.
+func (s *SystemdControlServer) IdleCheck(ctx context.Context, req *givc_systemd.Empty) (*givc_systemd.IdleResponse, error) {
+	reason, err := idleReason()
+	if err != nil {
+		return nil, grpc_status.Error(grpc_codes.Unknown, fmt.Sprintf("idle check failed: %s", err))
+	}
+	return &givc_systemd.IdleResponse{Idle: reason == "", Reason: reason}, nil
+}
+
 // MonitorUnit handles the gRPC request to monitor a systemd unit's resource usage.
 // This is legacy code and will be removed.
 func (s *SystemdControlServer) MonitorUnit(req *givc_systemd.UnitResourceRequest, stream givc_systemd.UnitControlService_MonitorUnitServer) error {
